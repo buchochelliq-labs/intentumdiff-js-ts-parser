@@ -696,7 +696,75 @@ fn unnamed_tokens(node: tree_sitter::Node<'_>, words: &[&str]) -> Option<CstNode
     })
 }
 
+/// The text that a multi-line JSX text renders, and the bytes of the node that hold it.
+///
+/// JSX drops the white space around a line break and the lines that have nothing else, and joins
+/// the lines that are left with one space. So the indentation and the line breaks of
+/// `<p>\n  hi\n</p>` are layout. White space on one line is content, and is kept.
+fn rendered_jsx_text(node: tree_sitter::Node<'_>, text: &str) -> (String, std::ops::Range<usize>) {
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    // The grammar ends the text at a character reference, but JSX does not, so a line break
+    // beside `&amp;` is a space.
+    let continues = |sibling: Option<tree_sitter::Node<'_>>| {
+        sibling.is_some_and(|sibling| sibling.kind() == "html_character_reference")
+    };
+    let (before, after) = (continues(node.prev_sibling()), continues(node.next_sibling()));
+    let lines: Vec<&str> = text.split(['\n', '\r']).collect();
+    let mut parts: Vec<&str> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let (first, last) = (index == 0, index + 1 == lines.len());
+        let mut line = *line;
+        if !first {
+            line = line.trim_start_matches(space);
+        }
+        if !last {
+            line = line.trim_end_matches(space);
+        }
+        if !line.is_empty() || (first && before) || (last && after) {
+            parts.push(line);
+        }
+    }
+    let start = if parts.first().is_some_and(|part| text.starts_with(part) && !part.is_empty()) {
+        0
+    } else {
+        text.len() - text.trim_start_matches(space).len()
+    };
+    let end = if parts.last().is_some_and(|part| text.ends_with(part) && !part.is_empty()) {
+        text.len()
+    } else {
+        text.trim_end_matches(space).len()
+    };
+    (parts.join(" "), if start < end { start..end } else { 0..text.len() })
+}
+
+/// The row and column `offset` bytes into a node's text.
+fn point_in(node: tree_sitter::Node<'_>, text: &str, offset: usize) -> (u32, u32) {
+    let before = &text[..offset];
+    let start = node.start_position();
+    let row = start.row + before.matches('\n').count();
+    let col = before.rfind('\n').map_or(start.column + offset, |line| offset - line - 1);
+    (row as u32, col as u32)
+}
+
 fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
+    if node.kind() == "jsx_text" && !node.is_missing() {
+        let text = node.utf8_text(source).unwrap_or("");
+        if text.contains(['\n', '\r']) {
+            let (rendered, bytes) = rendered_jsx_text(node, text);
+            let (start_line, start_col) = point_in(node, text, bytes.start);
+            let (end_line, end_col) = point_in(node, text, bytes.end);
+            return CstNode {
+                node_type: "jsx_text".to_string(),
+                named: true,
+                text: Some(rendered),
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+                children: Vec::new(),
+            };
+        }
+    }
     let mut children: Vec<CstNode> = Vec::new();
     let mut words: Vec<&str> = Vec::new();
     let mut cursor = node.walk();
@@ -1129,6 +1197,55 @@ mod tests {
                 assert!(pos["end_col"].as_u64().unwrap() > pos["start_col"].as_u64().unwrap());
             }
         }
+    }
+
+    /// The labels of the JSX text of an element, and where the first one is.
+    fn jsx_texts(element: &str) -> (Vec<String>, serde_json::Value) {
+        fn collect(node: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
+            if node["node_type"] == "jsx_text" {
+                found.push(node.clone());
+            }
+            node["children"].as_array().into_iter().flatten().for_each(|c| collect(c, found));
+        }
+        let mut found = Vec::new();
+        collect(&tree(&format!("x = {element};\n"), "tsx", "a.tsx"), &mut found);
+        let labels = found.iter().map(|n| n["label"].as_str().unwrap().to_string()).collect();
+        (labels, found.first().map_or(serde_json::Value::Null, |n| n["position"].clone()))
+    }
+
+    #[test]
+    fn jsx_text_is_what_the_element_renders() {
+        for (element, expected) in [
+            ("<p>hi</p>", vec!["hi"]),
+            ("<p>\n  hi\n</p>", vec!["hi"]),
+            ("<p>\r\n\thi\r\n</p>", vec!["hi"]),
+            ("<p>\n  hi\n\n      there\n</p>", vec!["hi there"]),
+            // White space on one line is content.
+            ("<p>a  b</p>", vec!["a  b"]),
+            ("<p> hi</p>", vec![" hi"]),
+            ("<p>\n  hi <b>x</b> y\n</p>", vec!["hi ", "x", " y"]),
+            ("<p>\n  hi\n  <b>x</b>\n</p>", vec!["hi", "x"]),
+            // A line break beside a character reference is a space.
+            ("<p>\n  a &amp;\n  b\n</p>", vec!["a ", " b"]),
+            ("<p>\n  a\n  &amp; b\n</p>", vec!["a ", " b"]),
+            // A no-break space is not white space to JSX.
+            ("<p>\n  \u{a0}hi\n</p>", vec!["\u{a0}hi"]),
+        ] {
+            assert_eq!(jsx_texts(element).0, expected, "{element:?}");
+        }
+        let position = jsx_texts("<p>\n  h\u{ef}\n  there\n</p>").1;
+        assert_eq!(
+            ["start_line", "start_col", "end_line", "end_col"].map(|key| position[key].as_u64().unwrap()),
+            [1, 2, 2, 7]
+        );
+    }
+
+    #[test]
+    fn jsx_layout_does_not_change_the_hash() {
+        let hash = |element: &str| tree(&format!("x = {element};\n"), "tsx", "a.tsx")["structural_hash"].clone();
+        assert_eq!(hash("<p>hi there</p>"), hash("<p>\n    hi\n    there\n</p>"));
+        assert_ne!(hash("<p>hi there</p>"), hash("<p>\n    hi\n    you\n</p>"));
+        assert_ne!(hash("<p>\n  hi <b>x</b>\n</p>"), hash("<p>\n  hi\n  <b>x</b>\n</p>"));
     }
 
     fn find_node<'a>(
