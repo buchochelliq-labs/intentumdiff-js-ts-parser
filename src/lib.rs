@@ -666,29 +666,25 @@ fn async_variant_of(node: tree_sitter::Node<'_>) -> Option<&'static str> {
 /// Node type of the hidden child that puts a node's unnamed tokens into its hash.
 const UNNAMED_TOKENS: &str = "unnamed_tokens";
 
-/// Punctuation and quotes: another spelling, or already clear from the node's type.
-const LAYOUT_TOKENS: &[&str] =
-    &["(", ")", "{", "}", "[", "]", "<", ">", "/>", "</", ",", ";", ":", ".", "\"", "'", "`", "=>"];
+/// Punctuation, quotes, and the words that every node of their type has: another spelling, or
+/// already clear from the node's type. `async` is in the node type too.
+const IMPLIED_TOKENS: &[&str] = &[
+    "(", ")", "{", "}", "[", "]", "<", ">", "/>", "</", ",", ";", ":", ".", "\"", "'", "`", "=>",
+    "async", "function", "return", "export", "import", "from", "class", "interface", "if",
+];
 
 /// The words and marks of `node` that the grammar leaves unnamed, such as `static`, `readonly`,
 /// `get`, `type` and `?`. Only named children reach the tree, so without these `static a` and `a`
 /// gave one hash and the edit was called style only (core issue #401).
 ///
-/// The core recovers operators and the words of a `for` header itself, and `async` is already in
-/// the node type, so those are left out.
-fn unnamed_tokens(node: tree_sitter::Node<'_>) -> Option<CstNode> {
+/// The core recovers operators and the words of a `for` header itself, so those are left out.
+fn unnamed_tokens(node: tree_sitter::Node<'_>, words: &[&str]) -> Option<CstNode> {
     const RECOVERED_BY_CORE: &[&str] = &["binary", "unary", "update_expression", "assignment"];
-    if node.kind() == "for_in_statement" || RECOVERED_BY_CORE.iter().any(|part| node.kind().contains(part)) {
+    let kind = node.kind();
+    if kind == "for_in_statement" || RECOVERED_BY_CORE.iter().any(|part| kind.contains(part)) {
         return None;
     }
-    let mut cursor = node.walk();
-    let words: Vec<&str> = node
-        .children(&mut cursor)
-        .filter(|child| !child.is_named() && !child.is_error() && !child.is_missing())
-        .map(|child| child.kind())
-        .filter(|kind| *kind != "async" && !LAYOUT_TOKENS.contains(kind))
-        .collect();
-    (!words.is_empty()).then(|| CstNode {
+    Some(CstNode {
         node_type: UNNAMED_TOKENS.to_string(),
         named: false,
         text: Some(words.join(" ")),
@@ -701,14 +697,25 @@ fn unnamed_tokens(node: tree_sitter::Node<'_>) -> Option<CstNode> {
 }
 
 fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
-    let mut children: Vec<CstNode> = (0..node.child_count())
-        .filter_map(|i| node.child(i))
-        .filter(|child| child.is_named() || child.is_error() || child.is_missing())
-        .map(|child| node_to_cst(child, source))
-        .collect();
+    let mut children: Vec<CstNode> = Vec::new();
+    let mut words: Vec<&str> = Vec::new();
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if child.is_named() || child.is_error() || child.is_missing() {
+                children.push(node_to_cst(child, source));
+            } else if !IMPLIED_TOKENS.contains(&child.kind()) {
+                words.push(child.kind());
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
     // Last, so that every other child keeps its position and its id. A leaf's text has the tokens.
-    if !children.is_empty() {
-        children.extend(unnamed_tokens(node));
+    if !children.is_empty() && !words.is_empty() {
+        children.extend(unnamed_tokens(node, &words));
     }
 
     let text = if children.is_empty() {
