@@ -277,6 +277,9 @@ fn is_review_name_context(node_type: &str) -> bool {
 
 /// Extract a human-readable label from a CST node.
 fn leaf_text(node: &CstNode) -> String {
+    if node.node_type == UNNAMED_TOKENS {
+        return String::new();
+    }
     if node.is_leaf() {
         return node.text_or_empty().to_string();
     }
@@ -660,12 +663,53 @@ fn async_variant_of(node: tree_sitter::Node<'_>) -> Option<&'static str> {
     has_async.then_some(variant)
 }
 
+/// Node type of the hidden child that puts a node's unnamed tokens into its hash.
+const UNNAMED_TOKENS: &str = "unnamed_tokens";
+
+/// Punctuation and quotes: another spelling, or already clear from the node's type.
+const LAYOUT_TOKENS: &[&str] =
+    &["(", ")", "{", "}", "[", "]", "<", ">", "/>", "</", ",", ";", ":", ".", "\"", "'", "`", "=>"];
+
+/// The words and marks of `node` that the grammar leaves unnamed, such as `static`, `readonly`,
+/// `get`, `type` and `?`. Only named children reach the tree, so without these `static a` and `a`
+/// gave one hash and the edit was called style only (core issue #401).
+///
+/// The core recovers operators and the words of a `for` header itself, and `async` is already in
+/// the node type, so those are left out.
+fn unnamed_tokens(node: tree_sitter::Node<'_>) -> Option<CstNode> {
+    const RECOVERED_BY_CORE: &[&str] = &["binary", "unary", "update_expression", "assignment"];
+    if node.kind() == "for_in_statement" || RECOVERED_BY_CORE.iter().any(|part| node.kind().contains(part)) {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let words: Vec<&str> = node
+        .children(&mut cursor)
+        .filter(|child| !child.is_named() && !child.is_error() && !child.is_missing())
+        .map(|child| child.kind())
+        .filter(|kind| *kind != "async" && !LAYOUT_TOKENS.contains(kind))
+        .collect();
+    (!words.is_empty()).then(|| CstNode {
+        node_type: UNNAMED_TOKENS.to_string(),
+        named: false,
+        text: Some(words.join(" ")),
+        start_line: node.start_position().row as u32,
+        start_col: node.start_position().column as u32,
+        end_line: node.end_position().row as u32,
+        end_col: node.end_position().column as u32,
+        children: Vec::new(),
+    })
+}
+
 fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
-    let children: Vec<CstNode> = (0..node.child_count())
+    let mut children: Vec<CstNode> = (0..node.child_count())
         .filter_map(|i| node.child(i))
         .filter(|child| child.is_named() || child.is_error() || child.is_missing())
         .map(|child| node_to_cst(child, source))
         .collect();
+    // Last, so that every other child keeps its position and its id. A leaf's text has the tokens.
+    if !children.is_empty() {
+        children.extend(unnamed_tokens(node));
+    }
 
     let text = if children.is_empty() {
         // This text feeds structural hashes; clipping a display-sized prefix
@@ -1370,5 +1414,57 @@ mod depth_limit_tests {
     fn json_depth_skips_strings() {
         assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
         assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
+    }
+}
+
+#[cfg(test)]
+mod unnamed_token_tests {
+    use super::*;
+    use crate::exports::intentdiff::plugin::parser::Guest;
+
+    fn hash_of(source: &str) -> String {
+        let tree: serde_json::Value = serde_json::from_str(&JsTsParser::process(
+            source.into(), "typescript".into(), "a.ts".into(),
+        )).unwrap();
+        assert!(tree.get("error").is_none(), "{source}: {tree}");
+        tree["structural_hash"].as_str().unwrap().to_owned()
+    }
+
+    /// Core issue #401: these pairs gave one hash, so the edit was called style only.
+    #[test]
+    fn words_and_marks_the_grammar_leaves_unnamed_change_the_hash() {
+        for (old, new) in [
+            ("interface E { readonly key: string }", "interface E { key: string }"),
+            ("interface E { key?: string }", "interface E { key: string }"),
+            ("class E { key!: string }", "class E { key: string }"),
+            ("class E { static key: string }", "class E { key: string }"),
+            ("class E { declare key: string }", "class E { key: string }"),
+            ("class E { constructor(readonly a: string) {} }", "class E { constructor(a: string) {} }"),
+            ("class E { get a() { return 1 } }", "class E { a() { return 1 } }"),
+            ("class E { get a() { return 1 } }", "class E { set a() { return 1 } }"),
+            ("class E { async *f() {} }", "class E { async f() {} }"),
+            ("type T = { readonly [K in A]: B }", "type T = { [K in A]: B }"),
+            ("import type { A } from 'a'", "import { A } from 'a'"),
+            ("export default a", "export = a"),
+            ("let a = 1", "const a = 1"),
+            ("const enum A { a }", "enum A { a }"),
+            ("f?.(a)", "f(a)"),
+            ("function* f() { yield* a }", "function* f() { yield a }"),
+        ] {
+            assert_ne!(hash_of(old), hash_of(new), "{old} | {new}");
+        }
+    }
+
+    #[test]
+    fn layout_and_the_exported_tree_are_as_before() {
+        for (old, new) in [
+            ("class E { static key: string }", "class E {\n  static   key: string;\n}"),
+            ("f(a, b)", "f(a, b,)"),
+            ("let a = 'x'", "let  a = 'x';"),
+        ] {
+            assert_eq!(hash_of(old), hash_of(new), "{old} | {new}");
+        }
+        let tree = JsTsParser::process("class E { static key: string }".into(), "typescript".into(), "a.ts".into());
+        assert!(!tree.contains(UNNAMED_TOKENS), "{tree}");
     }
 }
