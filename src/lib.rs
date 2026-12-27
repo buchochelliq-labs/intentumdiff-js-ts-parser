@@ -737,6 +737,18 @@ fn rendered_jsx_text(node: tree_sitter::Node<'_>, text: &str) -> (String, std::o
     (parts.join(" "), if start < end { start..end } else { 0..text.len() })
 }
 
+/// Whether white space outside ASCII, such as a no-break space, is beside a line break. TypeScript
+/// drops it and Babel keeps it, so what the text renders is not known.
+fn has_disputed_space(text: &str) -> bool {
+    let layout = |c: char| matches!(c, ' ' | '\t');
+    let disputed = |c: char| c.is_whitespace() && !c.is_ascii();
+    let lines: Vec<&str> = text.split(['\n', '\r']).collect();
+    lines.iter().enumerate().any(|(index, line)| {
+        (index > 0 && line.trim_start_matches(layout).starts_with(disputed))
+            || (index + 1 < lines.len() && line.trim_end_matches(layout).ends_with(disputed))
+    })
+}
+
 /// The row and column `offset` bytes into a node's text.
 fn point_in(node: tree_sitter::Node<'_>, text: &str, offset: usize) -> (u32, u32) {
     let before = &text[..offset];
@@ -749,7 +761,7 @@ fn point_in(node: tree_sitter::Node<'_>, text: &str, offset: usize) -> (u32, u32
 fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     if node.kind() == "jsx_text" && !node.is_missing() {
         let text = node.utf8_text(source).unwrap_or("");
-        if text.contains(['\n', '\r']) {
+        if text.contains(['\n', '\r']) && !has_disputed_space(text) {
             let (rendered, bytes) = rendered_jsx_text(node, text);
             let (start_line, start_col) = point_in(node, text, bytes.start);
             let (end_line, end_col) = point_in(node, text, bytes.end);
@@ -1228,8 +1240,9 @@ mod tests {
             // A line break beside a character reference is a space.
             ("<p>\n  a &amp;\n  b\n</p>", vec!["a ", " b"]),
             ("<p>\n  a\n  &amp; b\n</p>", vec!["a ", " b"]),
-            // A no-break space is not white space to JSX.
-            ("<p>\n  \u{a0}hi\n</p>", vec!["\u{a0}hi"]),
+            // Compilers disagree about a no-break space beside a line break, so the source is kept.
+            ("<p>\n  \u{a0}hi\n</p>", vec!["\n  \u{a0}hi\n"]),
+            ("<p>\n  h\u{a0}i\n</p>", vec!["h\u{a0}i"]),
         ] {
             assert_eq!(jsx_texts(element).0, expected, "{element:?}");
         }
@@ -1245,6 +1258,7 @@ mod tests {
         let hash = |element: &str| tree(&format!("x = {element};\n"), "tsx", "a.tsx")["structural_hash"].clone();
         assert_eq!(hash("<p>hi there</p>"), hash("<p>\n    hi\n    there\n</p>"));
         assert_ne!(hash("<p>hi there</p>"), hash("<p>\n    hi\n    you\n</p>"));
+        assert_ne!(hash("<p>a\n\u{a0}b</p>"), hash("<p>a \u{a0}b</p>"));
         assert_ne!(hash("<p>\n  hi <b>x</b>\n</p>"), hash("<p>\n  hi\n  <b>x</b>\n</p>"));
     }
 
