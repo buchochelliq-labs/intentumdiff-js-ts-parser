@@ -372,6 +372,7 @@ fn label_for(node: &CstNode) -> String {
             let names: Vec<String> = node
                 .children
                 .iter()
+                .filter(|child| !TRIVIA.contains(&child.node_type.as_str()))
                 .filter_map(|child| {
                     let label = label_for(child);
                     if label.is_empty() || label == child.node_type {
@@ -1591,6 +1592,25 @@ mod unnamed_token_tests {
         ] {
             assert_ne!(hash_of(old), hash_of(new), "{old} | {new}");
         }
+    }
+
+    /// The label is a list of the names, and a comment between them is not one.
+    #[test]
+    fn a_comment_is_not_a_parameter() {
+        fn labels(node: &serde_json::Value, out: &mut Vec<String>) {
+            if node["node_type"] == "formal_parameters" {
+                out.push(node["label"].as_str().unwrap().to_owned());
+            }
+            node["children"].as_array().into_iter().flatten().for_each(|child| labels(child, out));
+        }
+        let label = |source: &str| {
+            let tree = JsTsParser::process(source.into(), "typescript".into(), "a.ts".into());
+            let mut out = Vec::new();
+            labels(&serde_json::from_str(&tree).unwrap(), &mut out);
+            out
+        };
+        assert_eq!(label("function f(a = 1, b: string) {}"), ["a, b"]);
+        assert_eq!(label("function f(\n  // first\n  a = 1, /* second */ b: string) {}"), ["a, b"]);
     }
 
     #[test]
