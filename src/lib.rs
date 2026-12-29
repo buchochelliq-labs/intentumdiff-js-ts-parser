@@ -835,12 +835,19 @@ fn select_language(language: &str, filename: &str) -> String {
 
 /// Deepest tree-sitter tree the recursive CST conversion will walk. Some inputs nest one
 /// level per character or line (`[[[[`, `((((`), and a few thousand levels overflow the
-/// stack, which in the Wasm sandbox is a trap rather than an error. Real files nest far less.
-const MAX_TREE_DEPTH: usize = 256;
+/// stack, which in the Wasm sandbox is a trap rather than an error. In the sandbox the stack
+/// holds about 800 levels, so this leaves half of it free.
+const MAX_TREE_DEPTH: usize = 400;
 
-/// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
-/// limit). A deeper tree is reported as an error envelope instead of output the host rejects.
-const MAX_OUTPUT_JSON_DEPTH: usize = 128;
+/// Deepest JSON nesting of the output: two levels for each node of the deepest tree. The engine
+/// reads far deeper ones and cuts them itself (core #428). Before that it read 128 levels, and a
+/// file with a chain of forty calls was refused either way.
+const MAX_OUTPUT_JSON_DEPTH: usize = 2 * MAX_TREE_DEPTH + 2;
+
+/// The same limit for a file with syntax errors, where deep nesting is mostly the grammar's
+/// recovery and not something the author wrote. It is the depth every JSON reader takes, and
+/// the depth the SDK's hostile-input check reads.
+const MAX_BROKEN_JSON_DEPTH: usize = 128;
 
 fn error_envelope(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
@@ -894,17 +901,19 @@ fn json_depth(text: &str) -> usize {
     max
 }
 
-fn bounded_output(json: String) -> String {
+fn bounded_output(json: String, has_errors: bool) -> String {
+    let limit = if has_errors { MAX_BROKEN_JSON_DEPTH } else { MAX_OUTPUT_JSON_DEPTH };
     let depth = json_depth(&json);
-    if depth > MAX_OUTPUT_JSON_DEPTH {
+    if depth > limit {
         return error_envelope(&format!(
-            "JavaScript/TypeScript semantic tree nests {depth} JSON levels deep (limit {MAX_OUTPUT_JSON_DEPTH})"
+            "JavaScript/TypeScript semantic tree nests {depth} JSON levels deep (limit {limit})"
         ));
     }
     json
 }
 
-fn parse_source(source: &str, language: &str, filename: &str) -> Result<CstNode, String> {
+/// The syntax tree, and whether the grammar found errors in the file.
+fn parse_source(source: &str, language: &str, filename: &str) -> Result<(CstNode, bool), String> {
     let mut parser = tree_sitter::Parser::new();
     let selected = select_language(language, filename);
     let lang = match selected.as_str() {
@@ -922,11 +931,11 @@ fn parse_source(source: &str, language: &str, filename: &str) -> Result<CstNode,
     if depth > MAX_TREE_DEPTH {
         return Err(format!("JavaScript/TypeScript syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
     }
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+    Ok((node_to_cst(tree.root_node(), source.as_bytes()), tree.root_node().has_error()))
 }
 
 fn process_impl(source: &str, language: &str, filename: &str) -> String {
-    let root: CstNode = match parse_source(source, language, filename) {
+    let (root, has_errors) = match parse_source(source, language, filename) {
         Ok(n) => n,
         Err(e) => return error_envelope(&e),
     };
@@ -936,7 +945,7 @@ fn process_impl(source: &str, language: &str, filename: &str) -> String {
         None => return r#"{"error":"Empty semantic tree"}"#.to_string(),
     };
     match serde_json::to_string(&sem) {
-        Ok(s) => bounded_output(s),
+        Ok(s) => bounded_output(s, has_errors),
         Err(e) => error_envelope(&format!("Serialisation error: {e}")),
     }
 }
@@ -1099,7 +1108,7 @@ mod tests {
         ] {
             for delimiter in ['"', '`'] {
                 let source = format!("const value = {delimiter}{payload}{delimiter};\n");
-                let cst = parse_source(&source, language, filename).unwrap();
+                let cst = parse_source(&source, language, filename).unwrap().0;
                 let leaf = cst
                     .walk()
                     .find(|node| node.text.as_deref() == Some(payload.as_str()))
@@ -1522,6 +1531,10 @@ mod depth_limit_tests {
     use super::*;
 
     fn error_of(out: &str) -> Option<String> {
+        // A tree can nest deeper than serde_json reads by default; an envelope never does.
+        if !out.starts_with("{\"error\"") {
+            return None;
+        }
         let v: serde_json::Value = serde_json::from_str(out).expect("valid JSON");
         v.get("error").and_then(|e| e.as_str()).map(str::to_string)
     }
@@ -1540,6 +1553,34 @@ mod depth_limit_tests {
                 assert!(!message.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn long_chains_and_sums_are_read() {
+        for (shape, expression) in [
+            ("sum", vec!["1"; 151].join(" + ")),
+            ("chain", format!("q{}", ".f(1)".repeat(60))),
+            ("calls", format!("{}1{}", "f(".repeat(60), ")".repeat(60))),
+        ] {
+            let source = format!("const x = {};\n", expression);
+            let out = process_impl(&source, "typescript", "a.ts");
+            assert_eq!(error_of(&out), None, "{shape}");
+            assert!(json_depth(&out) > 128, "{shape}: depth {}", json_depth(&out));
+        }
+    }
+
+    #[test]
+    fn a_broken_file_keeps_the_depth_every_reader_takes() {
+        let input = format!("{}{}", "(".repeat(256), ")".repeat(256));
+        let out = process_impl(&input, "typescript", "a.ts");
+        assert!(json_depth(&out) <= MAX_BROKEN_JSON_DEPTH, "depth {}", json_depth(&out));
+    }
+
+    #[test]
+    fn a_tree_past_the_limit_is_an_error() {
+        let source = format!("const x = {};\n", vec!["1"; 2 * MAX_TREE_DEPTH].join(" + "));
+        let out = process_impl(&source, "typescript", "a.ts");
+        assert!(error_of(&out).is_some_and(|message| !message.is_empty()));
     }
 
     #[test]
